@@ -402,6 +402,13 @@ async function createHolder(merchantId, profile, mode, options) {
 
   const record = await supabase.insert('maplerad_customers', row);
 
+  // A merchant whose new cards go to the new issuer: the holder is sent THERE FIRST. Whatever the previous issuer answers afterwards (a
+  // refusal, "Service momentanément indisponible"...) can no longer stop it: that issuer only matters for the holder's older cards.
+  const onNewIssuer = await require('./cardIssuer').issuerFor(merchantId, providerMode, 'individual') === 'monerails';
+  let sentFirst = null;
+  if (onNewIssuer) sentFirst = await enrollAtMonerails(record, profile);
+  const atNewIssuer = !!(sentFirst && sentFirst.monerails_cardholder_id);
+
   let mapleradCustomerId = null;
   try {
     // Step 1: create the customer (Tier 0) and capture the id it returns.
@@ -467,14 +474,22 @@ async function createHolder(merchantId, profile, mode, options) {
       { id: record.id },
       { status: 'enrolled', maplerad_customer_id: mapleradCustomerId, updated_at: new Date().toISOString() }
     );
-    // Pilot merchants (sandbox): the holder is also enrolled at Monerails, so its next cards can be issued there. Best effort: if it
-    // fails, the holder stays usable at the current issuer and its cards simply go there.
-    if (await require('./cardIssuer').issuerFor(merchantId, providerMode, 'individual') === 'monerails') {
-      const done = await enrollAtMonerails(updated, profile);
-      if (done) Object.assign(updated, done);
-    }
+    if (sentFirst) Object.assign(updated, sentFirst, { status: 'enrolled', maplerad_customer_id: mapleradCustomerId });
     return updated;
   } catch (err) {
+    if (atNewIssuer) {
+      // The previous issuer refused or is down, but the holder is at the new issuer: it is a valid holder for the new cards.
+      const [kept] = await supabase.update('maplerad_customers', { id: record.id }, { status: 'enrolled', maplerad_customer_id: mapleradCustomerId, failure_reason: null, updated_at: new Date().toISOString() });
+      console.warn(`Holder ${record.id}: previous issuer failed (${String(err.message).slice(0, 120)}); kept at the new issuer.`); // eslint-disable-line no-console
+      return Object.assign(kept || record, sentFirst, { status: 'enrolled' });
+    }
+    if (onNewIssuer && sentFirst && sentFirst.monerails_status === 'failed') {
+      // Refused by BOTH: the merchant is told what the new issuer answered (it is the one that matters for this merchant).
+      const detail = require('./cardIssuer').publicDetail(sentFirst.monerails_reason);
+      const refusal = Object.assign(new Error(detail ? `Notre banque partenaire a refusé la demande : ${detail}` : 'Notre banque partenaire a refusé la demande. Vérifiez les informations et les photos, puis réessayez.'), { code: 'HOLDER_REFUSED', httpStatus: 424 });
+      await supabase.update('maplerad_customers', { id: record.id }, { status: 'failed', maplerad_customer_id: mapleradCustomerId, failure_reason: refusal.message, updated_at: new Date().toISOString() });
+      throw refusal;
+    }
     await supabase.update(
       'maplerad_customers',
       { id: record.id },
@@ -493,7 +508,7 @@ const MONERAILS_ID_DOCS = { PASSPORT: 'passport', NIN: 'national_id', DRIVERS_LI
  * approved right away through Monerails' test helper, so the pilot can issue cards immediately; the real answer would come by the
  * cardholder.kyc_updated webhook. Never throws: the outcome is saved on the holder (monerails_status, monerails_reason).
  */
-async function enrollAtMonerails(holder, profile) {
+async function enrollAtMonerails(holder, profile, opts) {
   const live = holder.mode === 'live';
   const monerails = require('./monerails').forMode(live ? 'live' : 'sandbox');
   const identityImage = require('./identityImage');
@@ -504,10 +519,10 @@ async function enrollAtMonerails(holder, profile) {
   try {
     const id = profile.identity || {};
     const type = String(id.type || '').toUpperCase();
-    const front = await identityImage.toBase64Uri(id.imageUrl || id.image);
+    const front = (id.imageUrl || id.image) ? await identityImage.toBase64Uri(id.imageUrl || id.image) : null; // none for a holder created before photos were kept: the partner says so if it needs them
     const backRaw = id.imageBackUrl || id.image_back;
     const back = backRaw ? await identityImage.toBase64Uri(backRaw) : null;
-    if (/^data:image\/webp/i.test(front) || (back && /^data:image\/webp/i.test(back))) throw new Error('Format WebP non accepté : envoyez la photo de la pièce en JPEG ou PNG (4 Mo au plus).');
+    if (/^data:image\/webp/i.test(front || '') || (back && /^data:image\/webp/i.test(back))) throw new Error('Format WebP non accepté : envoyez la photo de la pièce en JPEG ou PNG (4 Mo au plus).');
     const addr = profile.address || {};
     const clean = require('./holderVerification').cleanText;
     const address = { line1: clean(addr.street || addr.line1).slice(0, 120), city: clean(addr.city).slice(0, 60), state: clean(addr.state || addr.city || addr.country || profile.country).slice(0, 60), postal_code: clean(addr.postalCode || addr.postal_code).replace(/\s+/g, '').slice(0, 20) || undefined };
@@ -515,7 +530,7 @@ async function enrollAtMonerails(holder, profile) {
     const created = await monerails.createCardholder({
       first_name: String(profile.firstName || '').slice(0, 50), last_name: String(profile.lastName || '').slice(0, 50), email: String(profile.email || '').slice(0, 200), country: String(profile.country || '').toUpperCase(),
       phone: phone.startsWith('+') ? phone : `+${phone}`, birth_date: profile.dob, type: 'customer', id_document: MONERAILS_ID_DOCS[type] || 'national_id',
-      id_number: String(id.number || profile.identificationNumber || ''), city: address.city, address, documents: back ? { front, back } : { front },
+      id_number: String(id.number || profile.identificationNumber || ''), city: address.city, address, ...(front ? { documents: back ? { front, back } : { front } } : {}),
     });
     const chId = created.data.id;
     await save({ monerails_cardholder_id: chId, monerails_status: 'pending', monerails_reason: null });
@@ -539,9 +554,51 @@ async function enrollAtMonerails(holder, profile) {
   } catch (err) {
     console.error(`Monerails enrollment failed for holder ${holder.id}: ${err.message}`); // eslint-disable-line no-console
     const failed = await save({ monerails_status: 'failed', monerails_reason: String(err.message || err).slice(0, 300) });
-    require('./monerailsBridge').notifyHolderResult(Object.assign({}, holder, failed), 'failed', err.message);
+    if (!(opts && opts.silent)) require('./monerailsBridge').notifyHolderResult(Object.assign({}, holder, failed), 'failed', err.message);
     return failed;
   }
+}
+
+
+/**
+ * Holders that exist only at the previous issuer (created there, or refused / down at the time) although the merchant's new cards go to the new
+ * issuer: sends them there now, with what we know (we keep no identity photos: if the new issuer needs them the holder is left "needs photo" and the
+ * merchant sends them from its dashboard or the verification API). No webhook is sent for the ones that cannot be created.
+ * Without confirm: only the count (preview).
+ */
+async function sendMissingHolders({ mode, merchantId, confirm, limit } = {}) {
+  const filters = {};
+  if (mode === 'live' || mode === 'sandbox') filters.mode = mode;
+  if (merchantId) filters.merchant_id = merchantId;
+  const rows = await supabase.select('maplerad_customers', filters, { order: 'created_at.desc', limit: 5000 });
+  const cardIssuer = require('./cardIssuer');
+  const issuerOf = new Map();
+  const list = [];
+  for (const h of rows) {
+    if (h.monerails_cardholder_id || h.status === 'rejected') continue;
+    const k = `${h.merchant_id}:${h.mode || 'sandbox'}`;
+    if (!issuerOf.has(k)) issuerOf.set(k, await cardIssuer.issuerFor(h.merchant_id, h.mode === 'live' ? 'live' : 'sandbox', 'individual').catch(() => null));
+    if (issuerOf.get(k) === 'monerails') list.push(h);
+  }
+  const todo = list.slice(0, limit || 100);
+  if (confirm !== true) return { sent: false, preview: true, holders: list.length };
+  const out = { sent: true, holders: todo.length, created: 0, needs_photo: 0, errors: 0, samples: [] };
+  for (const h of todo) {
+    const a = h.address || {};
+    const done = await enrollAtMonerails(h, {
+      firstName: h.first_name, lastName: h.last_name, email: h.email, country: h.country, dob: h.dob, phoneShortCode: h.phone_short_code, phoneNumber: h.phone_number,
+      identificationNumber: h.identification_number, address: { street: a.street || a.line1, city: a.city, state: a.state, postal_code: a.postal_code || a.postalCode, country: a.country },
+      identity: { type: 'NIN', number: h.identification_number },
+    }, { silent: true });
+    if (done && done.monerails_cardholder_id) {
+      out.created += 1;
+      if (h.status !== 'enrolled') await supabase.update('maplerad_customers', { id: h.id }, { status: 'enrolled', failure_reason: null, updated_at: new Date().toISOString() }).catch(() => {});
+    } else {
+      out.needs_photo += 1;
+      if (out.samples.length < 5) out.samples.push({ holder: h.id, reason: require('./cardIssuer').publicDetail(done && done.monerails_reason) || (done && done.monerails_reason) || null });
+    }
+  }
+  return out;
 }
 
 /**
@@ -1857,6 +1914,7 @@ function transactionWebhookData(card, t) {
 }
 
 module.exports = {
+  sendMissingHolders,
   reconcileMonerailsPending,
   removeFailedCards,
   applyMonerailsCardResult,

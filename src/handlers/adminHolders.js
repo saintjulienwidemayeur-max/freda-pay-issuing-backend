@@ -48,6 +48,13 @@ async function relaunch(ctx) {
   return { status: 200, body: r };
 }
 
+/** POST /admin/holders/send-missing { mode?, merchant_id?, confirm } : sends to the new issuer the holders that never got there (preview without confirm). */
+async function sendMissing(ctx) {
+  const b = ctx.body || {};
+  const r = await require('../services/cardOrchestrator').sendMissingHolders({ mode: b.mode, merchantId: /^mch_[A-Za-z0-9_]+$/.test(String(b.merchant_id || '')) ? b.merchant_id : undefined, confirm: b.confirm === true });
+  return { status: 200, body: r };
+}
+
 function httpError(status, code, message) { const e = new Error(message); e.httpStatus = status; e.code = code; return e; }
 const publicText = (t) => (t ? (require('../services/cardIssuer').publicDetail(t) || null) : null);
 
@@ -79,4 +86,4 @@ async function relaunchOne(ctx) {
   return { status: 200, body: { status: r.status, warning, documents_sent: !!front, submitted: !!r.submitted, needs_photo: !!r.needs_photo, reason: publicText(r.reason), error: publicText(r.error) || (r.error ? 'Envoi refusé : voir le détail du titulaire' : null) } };
 }
 
-module.exports = { list, relaunch, detail, relaunchOne };
+module.exports = { list, relaunch, sendMissing, detail, relaunchOne };
