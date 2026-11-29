@@ -10893,3 +10893,45 @@ test('admin subscriptions: lists paid live plans with status, takes a due one on
   assert.equal((await api('POST', '/admin/subscriptions/nope/issuing/charge', { token: a.adminToken })).status, 404);
   assert.equal((await api('POST', `/admin/subscriptions/${a.merchantId}/bogus/charge`, { token: a.adminToken })).status, 400);
 });
+
+test('holder creation on the new issuer: it is sent there first, the previous issuer failing afterwards no longer loses it; refused by both tells the merchant what the new issuer said; admin button sends the ones that never went', async () => {
+  const config = require('../src/config'); const saved = Object.assign({}, config.monerails);
+  const issuer = require('../src/services/cardIssuer');
+  const maplerad = require('../src/services/maplerad'); const realFor = maplerad.forMode;
+  const { server, st } = await monerailsMock(4568);
+  Object.assign(config.monerails, { baseUrl: 'http://localhost:4568/v1', testKey: 'mr_test_sandboxkey123', webhookSecret: 'whsec_hc' });
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  const body = (email) => ({ firstName: 'Nina', lastName: 'Holder', email, country: 'HT', dob: '1990-05-12', identificationNumber: 'NIN-777777', phoneNumber: '37099999', phoneShortCode: '+509',
+    address: { street: '3 Rue Test', city: 'Port-au-Prince', state: 'Ouest', postalHT: undefined, postalCode: 'HT6110', country: 'HT' }, identity: { type: 'NIN', number: 'NIN-777777', imageUrl: png, imageBackUrl: png } });
+  try {
+    await issuer.saveSettings({ new_cards: 'monerails', merchant_issuer: {} });
+    const m = await registerAndVerify({ business_name: 'Hold First', email: 'hold-first@example.com', password: 'password123' });
+    const token = m.data.session_token; const mid = m.data.merchant.id;
+    // the previous issuer is down: the holder is still created, at the new issuer
+    maplerad.forMode = () => ({ createCustomer: async () => { throw Object.assign(new Error('Service momentanément indisponible. Réessayez dans un instant.'), { httpStatus: 502 }); } });
+    const before = st.holders.length;
+    const ok = await api('POST', '/dashboard/cards/holders', { token, body: body('hold-first1@example.com') });
+    assert.equal(ok.status, 201, JSON.stringify(ok.data));
+    assert.equal(st.holders.length, before + 1, 'sent to the new issuer');
+    const row = mockTables.maplerad_customers.find((h) => h.email === 'hold-first1@example.com');
+    assert.equal(row.status, 'enrolled'); assert.ok(row.monerails_cardholder_id);
+    // refused by both: the merchant reads what the new issuer said, no 502
+    const realCreate = st.holders.push.bind(st.holders);
+    maplerad.forMode = () => ({ createCustomer: async () => { throw Object.assign(new Error('refusé'), { httpStatus: 400 }); } });
+    config.monerails.baseUrl = 'http://localhost:1/v1'; // the new issuer cannot be reached either
+    const no = await api('POST', '/dashboard/cards/holders', { token, body: body('hold-first2@example.com') });
+    assert.ok(no.status >= 400 && no.status !== 502, JSON.stringify(no.data));
+    assert.ok(!/monerails|maplerad/i.test(JSON.stringify(no.data)), 'no partner name');
+    config.monerails.baseUrl = 'http://localhost:4568/v1';
+    void realCreate;
+    // admin button: a holder that only exists at the previous issuer is sent to the new one
+    maplerad.forMode = realFor;
+    mockTables.maplerad_customers.push({ id: 'mpc_never1', merchant_id: mid, mode: 'sandbox', status: 'failed', failure_reason: 'Service momentanément indisponible.', first_name: 'Old', last_name: 'One', email: 'never1@example.com', country: 'HT', dob: '1990-01-01', identification_number: 'NIN-5555555', phone_short_code: '+509', phone_number: '37011111', address: { street: '1 Rue Vieille', city: 'Jacmel', state: 'Sud-Est', postal_code: 'HT8110' }, created_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+    const { token: ownerToken } = await adminLogin('owner');
+    const pv = await api('POST', '/admin/holders/send-missing', { token: ownerToken, body: { mode: 'sandbox' } });
+    assert.equal(pv.status, 200); assert.equal(pv.data.preview, true); assert.ok(pv.data.holders >= 1);
+    const go = await api('POST', '/admin/holders/send-missing', { token: ownerToken, body: { mode: 'sandbox', merchant_id: mid, confirm: true } });
+    assert.equal(go.status, 200, JSON.stringify(go.data)); assert.ok(go.data.created + go.data.needs_photo >= 1);
+    assert.equal((await api('POST', '/admin/holders/send-missing', { body: {} })).status, 401);
+  } finally { maplerad.forMode = realFor; Object.assign(config.monerails, saved); await issuer.saveSettings({ new_cards: 'maplerad', merchant_issuer: {} }); await new Promise((r) => server.close(r)); }
+});

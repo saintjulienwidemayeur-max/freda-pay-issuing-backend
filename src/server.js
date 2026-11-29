@@ -225,6 +225,7 @@ router.post('/admin/holders/relaunch', adminSession.requireAdminSession, (ctx) =
   adminSession.requireComplianceRole(ctx);
   return require('./handlers/adminHolders').relaunch(ctx);
 });
+router.post('/admin/holders/send-missing', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return require('./handlers/adminHolders').sendMissing(ctx); });
 router.get('/admin/holders/:id', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return require('./handlers/adminHolders').detail(ctx); });
 router.post('/admin/holders/:id/relaunch', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return require('./handlers/adminHolders').relaunchOne(ctx); });
 router.get('/admin/holders', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return require('./handlers/adminHolders').list(ctx); });
