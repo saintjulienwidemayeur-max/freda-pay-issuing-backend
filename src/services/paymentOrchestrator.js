@@ -370,6 +370,50 @@ async function refreshStatus(merchantId, payment) {
   return payment; // still "no" (pending)
 }
 
+
+/**
+ * The team's manual settlement of a MonCash / Natcash payment that really succeeded at the partner (checked in its own dashboard) but that our
+ * system never credited (the partner never answered "OK", or answered with another reference). Exactly the automatic path: same fee, same
+ * claim (only one caller flips the status), same ledger entry and reference, same revenue line and the same `payment.succeeded` webhook, so it can
+ * never be credited twice. A payment already succeeded is only repaired when its ledger entry is missing.
+ */
+async function creditManually(payment, { adminLabel, note } = {}) {
+  const fail = (status, code, message) => Object.assign(new Error(message), { httpStatus: status, code });
+  if (!payment) throw fail(404, 'NOT_FOUND', 'Paiement introuvable.');
+  if (payment.provider === 'tranzak') throw fail(400, 'CARD_PAYMENT', 'Un paiement par carte se règle avec « Revérifier » : la banque confirme elle-même.');
+  const reference = payment.plopplop_reference;
+  const credited = await supabase.selectOne('ledger_entries', { merchant_id: payment.merchant_id, reference, related_id: payment.id }).catch(() => null);
+  if (credited) throw fail(409, 'ALREADY_CREDITED', 'Ce paiement est déjà crédité sur le solde du marchand.');
+  const merchant = await supabase.selectOne('merchants', { id: payment.merchant_id });
+  if (!merchant) throw fail(404, 'NOT_FOUND', 'Marchand introuvable.');
+  const pricingOverride = await supabase.selectOne('merchant_pricing', { merchant_id: payment.merchant_id });
+  const { fee, net } = pricing.computeGatewayFee(planKeyFor(merchant, 'gateway', payment.mode), payment.amount, pricingOverride);
+  const wasSucceeded = payment.status === 'succeeded';
+  let updated = payment;
+  if (!wasSucceeded) {
+    const [claimed] = await supabase.update('payments', { id: payment.id, status: payment.status }, { status: 'succeeded', fee, net_amount: net, updated_at: new Date().toISOString() });
+    if (!claimed) throw fail(409, 'CHANGED_MEANWHILE', 'Ce paiement vient de changer : rechargez la page.');
+    updated = claimed;
+  }
+  const amountToCredit = wasSucceeded && payment.net_amount != null ? Number(payment.net_amount) : net;
+  try {
+    await ledger.creditGateway(payment.merchant_id, amountToCredit, payment.currency, reference, payment.id, payment.mode);
+  } catch (err) {
+    if (!wasSucceeded) await supabase.update('payments', { id: payment.id, status: 'succeeded' }, { status: payment.status, updated_at: new Date().toISOString() }).catch(() => {});
+    throw err;
+  }
+  console.log(`Payment ${payment.id} credited manually by ${adminLabel || 'admin'}: ${amountToCredit} ${payment.currency} (${String(note || '').slice(0, 200)}).`); // eslint-disable-line no-console
+  if (!wasSucceeded) {
+    const gwCost = config.gatewayProviderCost;
+    const partnerCostHtg = gwCost.pct / 100 * Number(payment.amount) + gwCost.fixedHTG;
+    await revenue.log(payment.merchant_id, 'gateway_payment', fee, payment.currency, payment.id, payment.mode, pricing.htgToUsd(partnerCostHtg)).catch(() => {});
+    webhookDispatcher.dispatch(payment.merchant_id, 'payment.succeeded', {
+      id: updated.id, reference: updated.own_reference, amount: Number(updated.amount), currency: updated.currency, method: updated.method, fee: Number(updated.fee), net_amount: Number(updated.net_amount),
+    });
+  }
+  return { payment: updated, credited: amountToCredit, currency: payment.currency, repaired: wasSucceeded };
+}
+
 async function getById(merchantId, id) {
   return supabase.selectOne('payments', { id, merchant_id: merchantId });
 }
@@ -389,4 +433,4 @@ async function list(merchantId, limit, offset, mode, extra) {
   );
 }
 
-module.exports = { createPayment, refreshStatus, applyCardResult, reconcilePendingCards, reconcilePendingMobile, getById, getByOwnReference, list, VALID_METHODS };
+module.exports = { createPayment, refreshStatus, creditManually, applyCardResult, reconcilePendingCards, reconcilePendingMobile, getById, getByOwnReference, list, VALID_METHODS };
