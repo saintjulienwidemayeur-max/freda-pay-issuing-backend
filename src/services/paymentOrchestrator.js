@@ -414,6 +414,71 @@ async function creditManually(payment, { adminLabel, note } = {}) {
   return { payment: updated, credited: amountToCredit, currency: payment.currency, repaired: wasSucceeded };
 }
 
+
+/**
+ * The team's direct way to pull a payment from the payment partner onto the merchant's balance, for a payment that succeeded at the partner but
+ * whose confirmation never reached us (no webhook, a reference the partner no longer matches...). The partner is asked by its transaction id and/or by
+ * the reference; it must CONFIRM the payment (nothing is credited otherwise). If the payment is already one of ours it is settled; if it is unknown to
+ * us (nothing was created, or another reference) a payment is created for the chosen merchant from the partner's own figures. Credited once, like the
+ * automatic path (see creditManually).
+ */
+async function recoverFromPartner({ merchantId, transactionId, reference, amount, method, mode, adminLabel, note }) {
+  const fail = (status, code, message) => Object.assign(new Error(message), { httpStatus: status, code });
+  const tx = transactionId ? String(transactionId).trim().slice(0, 100) : '';
+  const ref = reference ? String(reference).trim().slice(0, 200) : '';
+  if (!tx && !ref) throw fail(400, 'MISSING_FIELDS', "Donnez l'ID de transaction du partenaire, sa référence, ou les deux.");
+  const merchant = await supabase.selectOne('merchants', { id: merchantId });
+  if (!merchant) throw fail(404, 'NOT_FOUND', 'Marchand introuvable.');
+  let row = null;
+  if (tx) row = await supabase.selectOne('payments', { plopplop_transaction_id: tx });
+  if (!row && ref) row = await supabase.selectOne('payments', { plopplop_reference: ref });
+  if (row && row.merchant_id !== merchant.id) throw fail(409, 'OTHER_MERCHANT', `Ce paiement appartient déjà à un autre marchand (${row.merchant_id}).`);
+  if (row && row.provider === 'tranzak') throw fail(400, 'CARD_PAYMENT', 'Un paiement par carte se règle avec « Revérifier ».');
+
+  const ask = (args) => plopplop.verifyPayment(args).catch(() => null);
+  const answers = [];
+  if (tx) answers.push(await ask({ transactionId: tx }));
+  if (ref) answers.push(await ask({ refferenceId: ref }));
+  const sure = answers.find((r) => r && r.data && paymentHealth.isConfirmed(r.data));
+  if (!sure) {
+    const last = answers.filter(Boolean).pop();
+    const label = last ? paymentHealth.LABEL[paymentHealth.classify(last)] : 'pas de réponse';
+    throw fail(400, 'PARTNER_NOT_CONFIRMED', `Le partenaire ne confirme pas ce paiement (réponse : ${label}). Rien n'a été crédité.`);
+  }
+  const d = sure.data;
+  // The partner's own figures decide who this payment is: it may already be one of ours under the transaction id or the reference it just gave
+  // (even if the team typed only one of the two), and then it is never created or credited a second time.
+  const partnerTx0 = String(d.transaction_id || d.id_transaction || tx || '').trim();
+  const partnerRef0 = String(ref || d.refference_id || '').trim();
+  if (!row && partnerTx0) row = await supabase.selectOne('payments', { plopplop_transaction_id: partnerTx0 });
+  if (!row && partnerRef0) row = await supabase.selectOne('payments', { plopplop_reference: partnerRef0 });
+  if (row && row.merchant_id !== merchant.id) throw fail(409, 'OTHER_MERCHANT', `Ce paiement appartient déjà à un autre marchand (${row.merchant_id}).`);
+  if (row && row.provider === 'tranzak') throw fail(400, 'CARD_PAYMENT', 'Un paiement par carte se règle avec « Revérifier ».');
+  const partnerAmount = d.montant != null && d.montant !== '' ? Number(d.montant) : null;
+  const given = amount != null && amount !== '' ? Number(amount) : null;
+  if (partnerAmount != null && given != null && partnerAmount !== given) throw fail(409, 'AMOUNT_MISMATCH', `Le partenaire indique ${partnerAmount} HTG, pas ${given}.`);
+  if (row) {
+    if (partnerAmount != null && Number(row.amount) !== partnerAmount) throw fail(409, 'AMOUNT_MISMATCH', `Le partenaire indique ${partnerAmount} HTG mais notre paiement est de ${Number(row.amount)} ${row.currency}.`);
+    return Object.assign(await creditManually(row, { adminLabel, note }), { created: false });
+  }
+  const finalAmount = partnerAmount != null ? partnerAmount : given;
+  if (!(finalAmount >= 20)) throw fail(400, 'AMOUNT_REQUIRED', "Le partenaire ne donne pas le montant : indiquez-le (HTG, au moins 20).");
+  const partnerTx = String(d.transaction_id || d.id_transaction || tx || '').slice(0, 100);
+  const created = await supabase.insert('payments', {
+    id: require('../utils/ids').generatePaymentId(),
+    merchant_id: merchant.id,
+    own_reference: `recovered-${partnerTx || ref}`.slice(0, 120),
+    plopplop_reference: partnerRef0 || `rec-${partnerTx}`,
+    plopplop_transaction_id: partnerTx || null,
+    amount: finalAmount,
+    currency: 'HTG',
+    method: ['moncash', 'natcash'].includes(String(method || d.method || '').toLowerCase()) ? String(method || d.method).toLowerCase() : 'moncash',
+    status: 'pending',
+    mode: mode === 'sandbox' ? 'sandbox' : 'live',
+  });
+  return Object.assign(await creditManually(created, { adminLabel, note }), { created: true });
+}
+
 async function getById(merchantId, id) {
   return supabase.selectOne('payments', { id, merchant_id: merchantId });
 }
@@ -433,4 +498,4 @@ async function list(merchantId, limit, offset, mode, extra) {
   );
 }
 
-module.exports = { createPayment, refreshStatus, creditManually, applyCardResult, reconcilePendingCards, reconcilePendingMobile, getById, getByOwnReference, list, VALID_METHODS };
+module.exports = { createPayment, refreshStatus, creditManually, recoverFromPartner, applyCardResult, reconcilePendingCards, reconcilePendingMobile, getById, getByOwnReference, list, VALID_METHODS };

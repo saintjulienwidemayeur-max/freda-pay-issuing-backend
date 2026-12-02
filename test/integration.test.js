@@ -10958,3 +10958,39 @@ test('admin: a payment that succeeded at the partner but never reached the balan
   assert.equal((await api('GET', `/v1/payments/${id}`, { token: testApiKeySecret })).data.status, 'succeeded');
   assert.equal((await api('POST', '/admin/payments/nope/credit', { token: owner.token, body: { confirm_partner_checked: true, note: 'xxxxxx' } })).status, 404);
 });
+
+test('admin: pull a payment from the payment partner onto the merchant balance: the partner must confirm it, unknown payments are created, never credited twice', async () => {
+  const owner = await adminLogin('owner');
+  const partner = async (path, body) => (await fetch(`http://localhost:4501${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+  const balance = async () => (await api('GET', '/v1/balance', { token: testApiKeySecret })).data.gateway.available;
+  const recover = (body, token = owner.token) => api('POST', '/admin/payments/recover', { token, body: { merchant_id: merchantId, mode: 'sandbox', note: 'webhook du partenaire non reçu', ...body } });
+  // a payment made at the partner that our system never heard of
+  const ref = 'EXT-REF-' + Date.now();
+  const made = await partner('/api/paiement-marchand', { client_id: 'pp_test_client', refference_id: ref, montant: 1500, payment_method: 'moncash' });
+  assert.ok(made.transaction_id, JSON.stringify(made));
+  // not paid at the partner: nothing is credited
+  const before = await balance();
+  const no = await recover({ partner_transaction_id: made.transaction_id });
+  assert.equal(no.status, 400); assert.equal(no.data.error.code, 'PARTNER_NOT_CONFIRMED');
+  assert.equal(await balance(), before);
+  assert.equal((await recover({ partner_transaction_id: made.transaction_id }, null)).status, 401);
+  assert.equal((await recover({ partner_transaction_id: made.transaction_id, note: 'x' })).data.error.code, 'NOTE_REQUIRED');
+  assert.equal((await recover({})).data.error.code, 'MISSING_FIELDS');
+  // paid at the partner: pulled onto the balance (net of the plan fee), the merchant's integration is told
+  await partner('/__control/confirm-payment', { refference_id: ref });
+  const wrong = await recover({ partner_transaction_id: made.transaction_id, amount: 999 });
+  assert.equal(wrong.status, 409); assert.equal(wrong.data.error.code, 'AMOUNT_MISMATCH');
+  const ok = await recover({ partner_transaction_id: made.transaction_id });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.created, true); assert.equal(ok.data.status, 'succeeded');
+  assert.ok(ok.data.credited > 0 && ok.data.credited <= 1500);
+  assert.equal(Math.round((await balance() - before) * 100) / 100, ok.data.credited);
+  // a second time (by transaction id or by reference): refused, never twice
+  const twice = await recover({ partner_transaction_id: made.transaction_id });
+  assert.equal(twice.status, 409); assert.equal(twice.data.error.code, 'ALREADY_CREDITED');
+  assert.equal((await recover({ partner_reference: ref })).status, 409);
+  assert.equal(Math.round((await balance() - before) * 100) / 100, ok.data.credited);
+  // an unknown merchant / a payment the partner does not know
+  assert.equal((await recover({ merchant_id: 'mch_nope', partner_transaction_id: made.transaction_id })).status, 404);
+  assert.equal((await recover({ partner_transaction_id: '999999999' })).data.error.code, 'PARTNER_NOT_CONFIRMED');
+});
