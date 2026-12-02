@@ -170,4 +170,18 @@ async function recheckMerchant(ctx) {
   return { status: 200, body: { checked: results.length, settled: results.filter((r) => r.settled).length, partner_answers: kinds, results } };
 }
 
-module.exports = { overview, detail, recheckPayment, recheckMerchant };
+/**
+ * POST /admin/payments/:id/credit { note, confirm_partner_checked } : the payment succeeded at the partner (the team saw it in the partner's
+ * dashboard) but never reached the merchant's Gateway balance. Credits it exactly like the automatic path (fee, ledger, webhook), once.
+ */
+async function creditPayment(ctx) {
+  const b = ctx.body || {};
+  if (b.confirm_partner_checked !== true) throw httpError(400, 'CONFIRMATION_REQUIRED', "Confirmez que vous avez vérifié ce paiement dans le tableau de bord du partenaire (confirm_partner_checked: true).");
+  const note = String(b.note || '').trim();
+  if (note.length < 5) throw httpError(400, 'NOTE_REQUIRED', "Écrivez une note (au moins 5 caractères) : numéro de transaction du partenaire, ce que vous avez vu.");
+  const p = await supabase.selectOne('payments', { id: ctx.params.id });
+  const r = await paymentOrchestrator.creditManually(p, { adminLabel: (ctx.admin && ctx.admin.email) || ctx.adminId, note });
+  return { status: 200, body: { id: r.payment.id, status: 'succeeded', credited: r.credited, currency: r.currency, repaired: r.repaired } };
+}
+
+module.exports = { overview, detail, recheckPayment, recheckMerchant, creditPayment };

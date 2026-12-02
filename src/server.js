@@ -489,6 +489,7 @@ router.post('/admin/cards/import-transactions', adminSession.requireAdminSession
 router.get('/admin/payments/problems', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return adminPaymentProblemHandlers.overview(ctx); });
 router.get('/admin/payments/problems/:merchantId', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return adminPaymentProblemHandlers.detail(ctx); });
 router.post('/admin/payments/problems/:merchantId/recheck', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return adminPaymentProblemHandlers.recheckMerchant(ctx); });
+router.post('/admin/payments/:id/credit', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return adminPaymentProblemHandlers.creditPayment(ctx); });
 router.post('/admin/payments/:id/recheck', adminSession.requireAdminSession, (ctx) => { adminSession.requireComplianceRole(ctx); return adminPaymentProblemHandlers.recheckPayment(ctx); });
 router.get('/admin/payments/diagnostic', adminSession.requireAdminSession, apiTrafficAdmin(adminApiTrafficHandlers.paymentDiagnostic));
 router.post('/admin/payments/check', adminSession.requireAdminSession, apiTrafficAdmin(adminApiTrafficHandlers.checkPayment));

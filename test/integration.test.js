@@ -10935,3 +10935,26 @@ test('holder creation on the new issuer: it is sent there first, the previous is
     assert.equal((await api('POST', '/admin/holders/send-missing', { body: {} })).status, 401);
   } finally { maplerad.forMode = realFor; Object.assign(config.monerails, saved); await issuer.saveSettings({ new_cards: 'maplerad', merchant_issuer: {} }); await new Promise((r) => server.close(r)); }
 });
+
+test('admin: a payment that succeeded at the partner but never reached the balance is credited by hand, once, like the automatic path', async () => {
+  const owner = await adminLogin('owner');
+  const ref = 'MANUAL-' + Date.now();
+  const created = await api('POST', '/v1/payments', { token: testApiKeySecret, body: { amount: 2000, currency: 'HTG', method: 'moncash', reference: ref } });
+  assert.equal(created.status, 201);
+  const id = created.data.id;
+  const balance = async () => (await api('GET', '/v1/balance', { token: testApiKeySecret })).data.gateway.available;
+  const before = await balance();
+  const credit = (body, token = owner.token) => api('POST', `/admin/payments/${id}/credit`, { token, body });
+  assert.equal((await credit({ note: 'vu chez le partenaire' }, null)).status, 401);
+  assert.equal((await credit({ note: 'vu chez le partenaire' })).data.error.code, 'CONFIRMATION_REQUIRED', 'the team must say it checked the partner');
+  assert.equal((await credit({ confirm_partner_checked: true, note: 'ok' })).data.error.code, 'NOTE_REQUIRED');
+  const ok = await credit({ confirm_partner_checked: true, note: 'Transaction 123456 réussie chez le partenaire' });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.status, 'succeeded'); assert.ok(ok.data.credited > 0 && ok.data.credited <= 2000); assert.equal(ok.data.repaired, false);
+  assert.equal(Math.round((await balance() - before) * 100) / 100, ok.data.credited);
+  const again = await credit({ confirm_partner_checked: true, note: 'deuxième clic' });
+  assert.equal(again.status, 409); assert.equal(again.data.error.code, 'ALREADY_CREDITED');
+  assert.equal(Math.round((await balance() - before) * 100) / 100, ok.data.credited, 'never credited twice');
+  assert.equal((await api('GET', `/v1/payments/${id}`, { token: testApiKeySecret })).data.status, 'succeeded');
+  assert.equal((await api('POST', '/admin/payments/nope/credit', { token: owner.token, body: { confirm_partner_checked: true, note: 'xxxxxx' } })).status, 404);
+});
