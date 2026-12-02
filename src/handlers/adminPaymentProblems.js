@@ -184,4 +184,25 @@ async function creditPayment(ctx) {
   return { status: 200, body: { id: r.payment.id, status: 'succeeded', credited: r.credited, currency: r.currency, repaired: r.repaired } };
 }
 
-module.exports = { overview, detail, recheckPayment, recheckMerchant, creditPayment };
+/**
+ * POST /admin/payments/recover { merchant_id | merchant_email, partner_transaction_id?, partner_reference?, amount?, method?, mode?, note } :
+ * pulls a payment that succeeded at the payment partner onto the merchant's Gateway balance. The partner must confirm it.
+ */
+async function recoverPayment(ctx) {
+  const b = ctx.body || {};
+  const note = String(b.note || '').trim();
+  if (note.length < 5) throw httpError(400, 'NOTE_REQUIRED', 'Écrivez une note (au moins 5 caractères) : pourquoi le paiement n\'a pas été crédité.');
+  let merchantId = String(b.merchant_id || '').trim();
+  if (!merchantId && b.merchant_email) {
+    const m = await supabase.selectOne('merchants', { email: String(b.merchant_email).trim().toLowerCase() });
+    merchantId = m ? m.id : '';
+  }
+  if (!merchantId) throw httpError(400, 'MISSING_FIELDS', "Choisissez le marchand (merchant_id ou merchant_email).");
+  const r = await paymentOrchestrator.recoverFromPartner({
+    merchantId, transactionId: b.partner_transaction_id, reference: b.partner_reference, amount: b.amount, method: b.method, mode: b.mode, note,
+    adminLabel: (ctx.admin && ctx.admin.email) || ctx.adminId,
+  });
+  return { status: 200, body: { id: r.payment.id, status: 'succeeded', credited: r.credited, currency: r.currency, created: r.created, repaired: r.repaired } };
+}
+
+module.exports = { overview, detail, recheckPayment, recheckMerchant, creditPayment, recoverPayment };
