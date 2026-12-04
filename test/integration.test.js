@@ -10145,6 +10145,29 @@ test('issuer choice per merchant: overrides the global switch both ways, is owne
   } finally { await issuer.saveSettings({ new_cards: 'maplerad', merchant_issuer: {} }); }
 });
 
+test('Maplerad switched off: every new holder/card goes to the new issuer, per-merchant choices are ignored, nothing is created at the old one, owner only', async () => {
+  const secrets = require('../src/services/agent/secrets');
+  const issuer = require('../src/services/cardIssuer');
+  await secrets.save({ monerails_test_key: 'mr_test_off1', monerails_webhook_secret: 'whsec_off', monerails_live_key: '', monerails_live_webhook_secret: '' });
+  const owner = await adminLogin('owner');
+  const m = await registerAndVerify({ email: 'mpoff@example.com', business_name: 'MP Off', password: 'Passw0rd!x' });
+  const id = m.data.merchant.id;
+  try {
+    await issuer.saveSettings({ new_cards: 'maplerad', merchant_issuer: { [id]: 'maplerad' } });
+    assert.equal(await issuer.issuerFor(id, 'sandbox', 'individual'), 'maplerad');
+    const viewer = await adminLogin('viewer');
+    assert.equal((await api('PUT', '/admin/monerails/issuer', { token: viewer.token, body: { maplerad_off: true } })).status, 403);
+    const off = await api('PUT', '/admin/monerails/issuer', { token: owner.token, body: { maplerad_off: true } });
+    assert.equal(off.status, 200); assert.equal(off.data.issuer.maplerad_off, true);
+    assert.equal(await issuer.issuerFor(id, 'sandbox', 'individual'), 'monerails', 'the merchant choice no longer matters');
+    assert.equal(await issuer.issuerFor(id, 'live', 'individual'), 'maplerad', 'Live without its keys cannot go to the new issuer');
+    await assert.rejects(() => issuer.assertMapleradOpen(), (e) => e.code === 'CARD_SERVICE_PAUSED' && e.httpStatus === 424 && !/maplerad|monerails/i.test(e.message));
+    await api('PUT', '/admin/monerails/issuer', { token: owner.token, body: { maplerad_off: false } });
+    assert.equal(await issuer.issuerFor(id, 'sandbox', 'individual'), 'maplerad');
+    await assert.doesNotReject(() => issuer.assertMapleradOpen());
+  } finally { await issuer.saveSettings({ new_cards: 'maplerad', merchant_issuer: {}, maplerad_off: false }); }
+});
+
 test('issuer switch: a holder created BEFORE the switch is enrolled at the new issuer at its next card (Sandbox) and the card is created there', async () => {
   const config = require('../src/config');
   const issuer = require('../src/services/cardIssuer');
