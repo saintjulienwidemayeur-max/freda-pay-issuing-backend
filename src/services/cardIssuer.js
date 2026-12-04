@@ -11,7 +11,7 @@ const monerails = require('./monerails');
  * Settings (platform_settings "card_issuer"): { new_cards: 'maplerad' | 'monerails', pilot_merchants: [merchant ids], low_balance_usd }.
  */
 const KEY = 'card_issuer';
-const DEFAULTS = { new_cards: 'maplerad', pilot_merchants: [], merchant_issuer: {}, low_balance_usd: 200, live_enabled: false, live_low_balance_usd: 500 };
+const DEFAULTS = { new_cards: 'maplerad', pilot_merchants: [], merchant_issuer: {}, low_balance_usd: 200, live_enabled: false, live_low_balance_usd: 500, maplerad_off: false };
 let cache = null; let at = 0;
 
 async function settings() {
@@ -36,6 +36,7 @@ async function saveSettings(patch, adminEmail) {
     const list = Array.isArray(patch.pilot_merchants) ? patch.pilot_merchants : String(patch.pilot_merchants || '').split(/[\s,;]+/);
     next.pilot_merchants = [...new Set(list.map((x) => String(x).trim()).filter((x) => /^mch_[A-Za-z0-9_]+$/.test(x)))].slice(0, 50);
   }
+  if (patch.maplerad_off !== undefined) next.maplerad_off = patch.maplerad_off === true || patch.maplerad_off === 'true';
   if (patch.live_enabled !== undefined) {
     next.live_enabled = patch.live_enabled === true || patch.live_enabled === 'true';
     if (next.live_enabled && !(monerails.configured('live') && require('../config').monerails.liveWebhookSecret)) {
@@ -62,11 +63,20 @@ async function issuerFor(merchantId, mode, kind) {
   const live = mode === 'live';
   if ((kind && kind !== 'individual') || !monerails.configured(live ? 'live' : 'sandbox')) return 'maplerad';
   const s = await settings();
+  // The old issuer is switched off: every new holder and card goes to the new one, whatever was chosen per merchant or for the Live switch.
+  if (s.maplerad_off && !(live && !require('../config').monerails.liveWebhookSecret)) return 'monerails';
   const own = (s.merchant_issuer || {})[merchantId] || null;
   if (own === 'maplerad') return 'maplerad';
   if (own === 'monerails') return live && !require('../config').monerails.liveWebhookSecret ? 'maplerad' : 'monerails';
   if (live && !s.live_enabled) return 'maplerad'; // the Live switch applies to the global choice and to the old "pilot" list
   return s.new_cards === 'monerails' || (s.pilot_merchants || []).includes(merchantId) ? 'monerails' : 'maplerad';
+}
+
+/** The old issuer is switched off by the admin: no NEW holder or card is created there (existing cards keep working). */
+async function mapleradOff() { return !!(await settings()).maplerad_off; }
+async function assertMapleradOpen() {
+  if (!(await mapleradOff())) return;
+  throw Object.assign(new Error('Notre banque partenaire est momentanément indisponible pour la création de nouvelles cartes. Réessayez plus tard.'), { code: 'CARD_SERVICE_PAUSED', httpStatus: 424 });
 }
 
 /** The partner chosen for one merchant: 'maplerad' | 'monerails', or null = follows the global switch. */
@@ -250,4 +260,4 @@ async function checkMonerailsBalance() {
   return out;
 }
 
-module.exports = { floatCovers, resetFloatCache, alertFloatShortage, isPartnerFloatShortage, publicDetail, merchantChoice, setMerchantIssuer, checkMonerailsBalance, settings, saveSettings, issuerFor, isMonerails, providerCardId, findByProviderId, ops, call, translateError };
+module.exports = { mapleradOff, assertMapleradOpen, floatCovers, resetFloatCache, alertFloatShortage, isPartnerFloatShortage, publicDetail, merchantChoice, setMerchantIssuer, checkMonerailsBalance, settings, saveSettings, issuerFor, isMonerails, providerCardId, findByProviderId, ops, call, translateError };

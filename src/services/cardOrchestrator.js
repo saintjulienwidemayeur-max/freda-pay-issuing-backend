@@ -408,6 +408,18 @@ async function createHolder(merchantId, profile, mode, options) {
   let sentFirst = null;
   if (onNewIssuer) sentFirst = await enrollAtMonerails(record, profile);
   const atNewIssuer = !!(sentFirst && sentFirst.monerails_cardholder_id);
+  if (await require('./cardIssuer').mapleradOff()) {
+    // The old issuer is switched off: the holder lives at the new issuer only.
+    if (atNewIssuer) {
+      const [kept] = await supabase.update('maplerad_customers', { id: record.id }, { status: 'enrolled', failure_reason: null, updated_at: new Date().toISOString() });
+      return Object.assign(kept || record, sentFirst, { status: 'enrolled' });
+    }
+    const why = sentFirst && sentFirst.monerails_status === 'failed' ? require('./cardIssuer').publicDetail(sentFirst.monerails_reason) : '';
+    const refusal = why ? Object.assign(new Error(`Notre banque partenaire a refusé la demande : ${why}`), { code: 'HOLDER_REFUSED', httpStatus: 424 })
+      : Object.assign(new Error('Notre banque partenaire est momentanément indisponible pour la création de nouveaux titulaires. Réessayez plus tard.'), { code: 'CARD_SERVICE_PAUSED', httpStatus: 424 });
+    await supabase.update('maplerad_customers', { id: record.id }, { status: 'failed', failure_reason: refusal.message, updated_at: new Date().toISOString() });
+    throw refusal;
+  }
 
   let mapleradCustomerId = null;
   try {
@@ -796,6 +808,7 @@ async function createIndividualCard({ merchantId, id, ownReference, brand, amoun
     useNewIssuer = false;
     require('./cardIssuer').alertFloatShortage({ id: null, merchant_id: merchantId, mode: effMode }, { message: `Solde insuffisant détecté avant la création : la carte de ${Number(amountUsd || 0)} $ a été créée chez l'ancien partenaire.` });
   }
+  if (!useNewIssuer) await require('./cardIssuer').assertMapleradOpen(); // the old issuer is switched off: no new card there
   if (useNewIssuer) {
     const merchantM = await getMerchant(merchantId);
     const planM = planKeyFor(merchantM, 'issuing', mode);
